@@ -17,8 +17,6 @@
 
 class Align : public GenericVideoFilter
 {
-	int systemFrameAlign;
-	int systemPlaneAlign;
   int isRGB;
 
   const int* GetPlanes() {
@@ -26,14 +24,6 @@ class Align : public GenericVideoFilter
     static const int planesRGB[] = { PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A };
     return isRGB ? planesRGB : planesYUV;
   }
-
-  template <typename T> T align_pitch(T v) {
-    return (v + systemFrameAlign - 1) & ~(systemFrameAlign - 1);
-  }
-
-	template <typename T> T align_plane(T v) {
-		return (v + systemPlaneAlign - 1) & ~(systemPlaneAlign - 1);
-	}
 
   template <typename pixel_t>
   void Proc(PVideoFrame& dst, PVideoFrame& src, PNeoEnv env)
@@ -56,21 +46,16 @@ class Align : public GenericVideoFilter
     }
   }
 
-  bool IsAligned(const PVideoFrame& frame)
+  bool IsAligned(const PVideoFrame& frame, int frameAlign, int planeAlign)
   {
     const int *planes = GetPlanes();
     for (int p = 0; p < 4; ++p) {
       int plane = planes[p];
-      if (frame->GetPitch(plane) == 0) continue;
-      const BYTE* ptr = frame->GetReadPtr(plane);
-      int pitch = frame->GetPitch(plane);
-      int rowSize = frame->GetRowSize(plane);
-
-      const BYTE* alignedPtr = (const BYTE*)align_plane((uintptr_t)ptr);
-      int alignedRowSize = align_pitch(rowSize);
-
-      if (alignedPtr != ptr) return false;
-      if (alignedRowSize != pitch) return false;
+      const int pitch = frame->GetPitch(plane);
+      if (pitch == 0) continue;
+      if (!IsPtrAligned(frame->GetReadPtr(plane), planeAlign)) return false;
+      // SeparateFieldsなどでpitchが倍になった場合も、後段が新規確保するフレームと同じpitchに詰め直す。
+      if (pitch != AlignNumber(frame->GetRowSize(plane), frameAlign)) return false;
     }
     return true;
   }
@@ -80,16 +65,6 @@ public:
     : GenericVideoFilter(child)
     , isRGB(vi.IsPlanarRGB() || vi.IsPlanarRGBA())
   {
-    PNeoEnv env = env_;
-    // これがよいのかはわからんが...CUDAの場合のみAEP_FRAME_ALIGNを見に行くようにしないと、
-    // CPUの場合に[Align]: New allocated frame is not aligned !!!が出てしまう
-    if (IS_CUDA) {
-      systemFrameAlign = (int)env->GetProperty(AEP_FRAME_ALIGN);
-		  systemPlaneAlign = (int)env->GetProperty(AEP_PLANE_ALIGN);
-    } else {
-      systemFrameAlign = FRAME_ALIGN;
-		  systemPlaneAlign = FRAME_ALIGN;
-    }
   }
 
   PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env_)
@@ -97,7 +72,12 @@ public:
     PNeoEnv env = env_;
 
     PVideoFrame src = child->GetFrame(n, env);
-    if (IsAligned(src)) {
+    // OnCUDAでは構築時と処理時のデバイスが異なるため、GetFrameで取得する。
+    // CPUではAEP_FRAME_ALIGNを使うと新規フレームの判定に失敗するためFRAME_ALIGNを使う。
+    const bool isCuda = IS_CUDA;
+    const int frameAlign = isCuda ? (int)env->GetProperty(AEP_FRAME_ALIGN) : FRAME_ALIGN;
+    const int planeAlign = isCuda ? (int)env->GetProperty(AEP_PLANE_ALIGN) : FRAME_ALIGN;
+    if (IsAligned(src, frameAlign, planeAlign)) {
       // 既にAlignされている
       return src;
     }
@@ -105,7 +85,7 @@ public:
     PVideoFrame dst = env->NewVideoFrame(vi);
 
     // for debug
-    if (IsAligned(dst) == false) {
+    if (!IsAligned(dst, frameAlign, planeAlign)) {
       env->ThrowError("[Align]: New allocated frame is not aligned !!!");
     }
 
