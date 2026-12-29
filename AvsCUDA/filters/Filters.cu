@@ -1,4 +1,4 @@
-#include "avisynth.h"
+﻿#include "avisynth.h"
 #include "avs/alignment.h"
 
 #include "../AvsCUDA.h"
